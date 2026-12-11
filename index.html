@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>YouTube to MP3</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { font: 15px/1.6 -apple-system, "Segoe UI", system-ui, sans-serif; color: #1f2328;
+         max-width: 560px; margin: 48px auto; padding: 0 16px; }
+  h1 { font-size: 22px; }
+  label { display: block; margin: 16px 0 4px; font-weight: 600; }
+  input[type=text] { width: 100%; box-sizing: border-box; padding: 8px; border: 1px solid #e5e7eb; border-radius: 4px; font: inherit; }
+  button { padding: 8px 14px; border: 1px solid #3b82d4; background: #3b82d4; color: #fff; border-radius: 4px; font: inherit; cursor: pointer; }
+  button.secondary { background: #fff; color: #3b82d4; }
+  button:disabled { opacity: .5; cursor: default; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  #folder { color: #57606a; }
+  #status { margin-top: 16px; padding: 10px; background: #f7f8fa; border: 1px solid #e5e7eb; border-radius: 4px; min-height: 1.6em; }
+  #status.err { color: #b42318; }
+  small { color: #57606a; }
+</style>
+</head>
+<body>
+<h1>YouTube to MP3</h1>
+
+<label for="url">YouTube link</label>
+<input type="text" id="url" placeholder="https://www.youtube.com/watch?v=...">
+
+<label>Save to</label>
+<div class="row">
+  <button class="secondary" id="pick" type="button">Choose folder</button>
+  <span id="folder">No folder selected (will use the browser's download folder)</span>
+</div>
+
+<p><button id="go" type="button">Download MP3</button></p>
+<div id="status">Ready.</div>
+<p><small>Only download content you own, are licensed to use, or that is in the public domain.</small></p>
+
+<script>
+  let dirHandle = null;
+  const $ = id => document.getElementById(id);
+
+  function setStatus(msg, isErr) {
+    $("status").textContent = msg;
+    $("status").className = isErr ? "err" : "";
+  }
+
+  $("pick").onclick = async () => {
+    if (!window.showDirectoryPicker) {
+      setStatus("Folder selection needs Chrome or Edge. The file will go to your default download folder.", true);
+      return;
+    }
+    try {
+      dirHandle = await showDirectoryPicker({ mode: "readwrite" });
+      $("folder").textContent = dirHandle.name;
+    } catch (e) { /* user cancelled */ }
+  };
+
+  $("go").onclick = async () => {
+    const url = $("url").value.trim();
+    if (!url) return setStatus("Paste a YouTube link first.", true);
+    $("go").disabled = true;
+    setStatus("Downloading and converting. This can take a minute...");
+    try {
+      const res = await fetch("/convert", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url })
+      });
+      if (!res.ok) throw new Error((await res.json()).error || "Conversion failed.");
+      const name = decodeURIComponent(res.headers.get("X-Filename") || "audio.mp3")
+                     .replace(/[\\/:*?"<>|]/g, "_");
+      const blob = await res.blob();
+
+      if (dirHandle) {
+        const file = await dirHandle.getFileHandle(name, { create: true });
+        const w = await file.createWritable();
+        await w.write(blob);
+        await w.close();
+        setStatus(`Saved "${name}" to folder "${dirHandle.name}".`);
+      } else {
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = name;
+        a.click();
+        URL.revokeObjectURL(a.href);
+        setStatus(`Downloaded "${name}" to your default download folder.`);
+      }
+    } catch (e) {
+      setStatus(e.message, true);
+    } finally {
+      $("go").disabled = false;
+    }
+  };
+</script>
+</body>
+</html>
