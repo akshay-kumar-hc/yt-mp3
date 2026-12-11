@@ -15,7 +15,9 @@ import logging
 import os
 import re
 import secrets
+import select
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -49,6 +51,10 @@ log = logging.getLogger("yt-mp3")
 
 class ConvertError(Exception):
     """Raised with a message that is safe to show to the user."""
+
+
+class ClientGone(Exception):
+    """The browser closed the connection (tab closed, page refreshed) mid-conversion."""
 
 
 # --------------------------------------------------------------------------- input
@@ -118,7 +124,15 @@ def build_command(video_id: str, out_dir: str) -> list:
     ]
 
 
-def run_downloader(cmd: list, cwd: str, timeout: float) -> None:
+def _kill(proc: subprocess.Popen) -> None:
+    if os.name == "posix":
+        os.killpg(proc.pid, signal.SIGKILL)  # also stops ffmpeg
+    else:
+        proc.kill()
+    proc.communicate()
+
+
+def run_downloader(cmd: list, cwd: str, timeout: float, cancelled=None) -> None:
     # Minimal environment: tokens and other secrets in the parent's environment are
     # not passed to the child process.
     env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL") if k in os.environ}
@@ -127,23 +141,26 @@ def run_downloader(cmd: list, cwd: str, timeout: float) -> None:
         cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE, start_new_session=posix,
     )
-    try:
-        _, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        if posix:
-            os.killpg(proc.pid, signal.SIGKILL)  # also stops ffmpeg
-        else:
-            proc.kill()
-        proc.communicate()
-        raise ConvertError("The conversion took too long and was stopped.") from None
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            _, err = proc.communicate(timeout=0.5)
+            break
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= deadline:
+                _kill(proc)
+                raise ConvertError("The conversion took too long and was stopped.") from None
+            if cancelled is not None and cancelled():
+                _kill(proc)
+                raise ClientGone() from None
     if proc.returncode != 0:
         log.warning("yt-dlp exited with %s: %s", proc.returncode,
                     err.decode("utf-8", "replace")[-500:].replace("\n", " | "))
         raise ConvertError("Could not convert this video.")
 
 
-def convert_to_mp3(video_id: str, out_dir: str) -> Path:
-    run_downloader(build_command(video_id, out_dir), out_dir, CONVERT_TIMEOUT_SECONDS)
+def convert_to_mp3(video_id: str, out_dir: str, cancelled=None) -> Path:
+    run_downloader(build_command(video_id, out_dir), out_dir, CONVERT_TIMEOUT_SECONDS, cancelled)
     files = [p for p in Path(out_dir).iterdir()
              if p.suffix == ".mp3" and p.is_file() and not p.is_symlink()]
     if len(files) != 1:
@@ -242,6 +259,14 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return self.headers.get("Host", "") in self.server.allowed_hosts
 
+    def _client_gone(self) -> bool:
+        """True once the browser has closed its end of the connection."""
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+        except OSError:
+            return True
+
     def _token_ok(self, supplied: str) -> bool:
         return hmac.compare_digest(supplied.encode(), self.server.token.encode())
 
@@ -302,14 +327,14 @@ class Handler(BaseHTTPRequestHandler):
             log.info("Converting video %s", video_id)
             with tempfile.TemporaryDirectory(prefix="yt-mp3-") as tmp:
                 try:
-                    mp3 = self.server.convert(video_id, tmp)
+                    mp3 = self.server.convert(video_id, tmp, cancelled=self._client_gone)
                 finally:
                     holding = False
                     self.server.busy.release()
                 self._stream_file(mp3)
         except ConvertError as exc:
             self._error(502, str(exc))
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+        except (ClientGone, BrokenPipeError, ConnectionResetError, TimeoutError):
             log.info("Client went away")
         except Exception:
             log.exception("Unexpected error")

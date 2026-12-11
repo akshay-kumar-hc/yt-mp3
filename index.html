@@ -95,7 +95,9 @@
         setStatus(`Downloaded "${name}" to your default download folder.`);
       }
     } catch (e) {
-      setStatus(e.message, true);
+      setStatus(e instanceof TypeError
+        ? "Can't reach the local server. Make sure server.py is still running, then open the link it prints (not index.html directly)."
+        : e.message, true);
     } finally {
       $("go").disabled = false;
     }

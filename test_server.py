@@ -16,7 +16,7 @@ PAGE = "<script nonce=\"__NONCE__\">const TOKEN=\"__AUTH_TOKEN__\";</script>"
 GOOD_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 
 
-def fake_convert(video_id, out_dir):
+def fake_convert(video_id, out_dir, cancelled=None):
     path = Path(out_dir) / "../etc/passwd: evil?.mp3".replace("/", "_")
     path.write_bytes(b"ID3" + video_id.encode())
     return path
@@ -349,7 +349,7 @@ class SlowConvert:
     release = threading.Event()
 
     @classmethod
-    def convert(cls, video_id, out_dir):
+    def convert(cls, video_id, out_dir, cancelled=None):
         cls.started.set()
         cls.release.wait(10)
         return fake_convert(video_id, out_dir)
@@ -372,11 +372,46 @@ class TestSingleConversionAtATime(ServerCase):
         self.assertEqual(resp.status, 200)
 
 
-def failing_convert(video_id, out_dir):
+class LongRunningConvert:
+    """Runs a real subprocess through run_downloader so cancellation is tested end to end."""
+    started = threading.Event()
+    finished = threading.Event()
+    killed = None
+
+    @classmethod
+    def convert(cls, video_id, out_dir, cancelled=None):
+        cls.started.set()
+        try:
+            server.run_downloader([sys.executable, "-c", "import time; time.sleep(60)"], out_dir, 60, cancelled)
+        finally:
+            cls.finished.set()
+        return fake_convert(video_id, out_dir)
+
+
+class TestClientDisconnect(ServerCase):
+    convert = staticmethod(LongRunningConvert.convert)
+
+    def test_closing_the_connection_stops_the_work_and_frees_the_lock(self):
+        body = json.dumps({"url": GOOD_URL}).encode()
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        sock.sendall((f"POST /convert HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+                      f"Content-Type: application/json\r\nX-Auth-Token: {TOKEN}\r\n"
+                      f"Content-Length: {len(body)}\r\n\r\n").encode() + body)
+        self.assertTrue(LongRunningConvert.started.wait(5))
+        sock.close()  # the browser tab is closed / refreshed
+        self.assertTrue(LongRunningConvert.finished.wait(10), "conversion kept running after the client left")
+        for _ in range(20):  # the lock is released right after
+            if not self.srv.busy.locked():
+                break
+            time.sleep(0.1)
+        self.assertFalse(self.srv.busy.locked())
+
+
+def failing_convert(video_id, out_dir, cancelled=None):
     raise RuntimeError("secret internal path /Users/someone/.ssh/id_rsa")
 
 
-def user_error_convert(video_id, out_dir):
+def user_error_convert(video_id, out_dir, cancelled=None):
     raise server.ConvertError("Could not convert this video.")
 
 
