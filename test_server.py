@@ -436,6 +436,211 @@ class TestConvertErrorMessage(ServerCase):
         self.assertEqual(json.loads(body)["error"], "Could not convert this video.")
 
 
+PLAYLIST_URL = "https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI"
+IDS = [f"vid{n:08d}" for n in range(1, 13)]  # 12 valid 11-character IDs
+
+
+class TestParseTarget(unittest.TestCase):
+    def test_playlist_and_video_links(self):
+        self.assertEqual(server.parse_target(PLAYLIST_URL), ("playlist", "PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI"))
+        self.assertEqual(server.parse_target("https://music.youtube.com/playlist?list=PL1234567890abc"),
+                         ("playlist", "PL1234567890abc"))
+        self.assertEqual(server.parse_target(GOOD_URL), ("video", "dQw4w9WgXcQ"))
+        # a watch link that also has list= is one video, not a whole playlist
+        self.assertEqual(server.parse_target(GOOD_URL + "&list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI"),
+                         ("video", "dQw4w9WgXcQ"))
+
+    def test_rejects_hostile_or_malformed_targets(self):
+        bad = [
+            "https://www.youtube.com/playlist", "https://www.youtube.com/playlist?list=",
+            "https://www.youtube.com/playlist?list=short", "https://www.youtube.com/playlist?list=" + "A" * 65,
+            "https://www.youtube.com/playlist?list=PL12345678901234%0a--exec",
+            "https://www.youtube.com/playlist?list=--exec=id12345",
+            "https://www.youtube.com/playlist?list=PL1234567890abc extra",
+            "https://evil.com/playlist?list=PL1234567890abc",
+            "https://youtube.com.evil.com/playlist?list=PL1234567890abc",
+            "http://www.youtube.com/playlist?list=PL1234567890abc",
+            "https://user@www.youtube.com/playlist?list=PL1234567890abc",
+            "https://www.youtube.com/@channel", "https://www.youtube.com/channel/UC1234567890abcdefghijkl",
+            "file:///etc/passwd", "", None, 5,
+        ]
+        for url in bad:
+            with self.subTest(url=url):
+                with self.assertRaises(server.InputError):
+                    server.parse_target(url)
+
+    def test_expand_command_is_safe(self):
+        cmd = server.build_expand_command("PL1234567890abc")
+        sep = cmd.index("--")
+        self.assertEqual(cmd[sep + 1:], ["https://www.youtube.com/playlist?list=PL1234567890abc"])
+        self.assertEqual(cmd[cmd.index("--use-extractors") + 1], "^youtube:tab$")
+        self.assertEqual(cmd[cmd.index("--playlist-end") + 1], str(server.MAX_BATCH + 1))
+        for flag in ("--ignore-config", "--flat-playlist", "--no-cache-dir"):
+            self.assertIn(flag, cmd[:sep])
+
+
+def fake_expand(playlist_id, cancelled=None):
+    return IDS[:server.MAX_BATCH + 1]
+
+
+class ExpandCase(ServerCase):
+    expand = staticmethod(fake_expand)
+    expand_rate_limit = 100
+
+    @classmethod
+    def setUpClass(cls):
+        cls.srv = server.Server(("127.0.0.1", 0), server.Handler, page=PAGE, token=TOKEN, convert=cls.convert,
+                                rate_limit=cls.rate_limit, expand=cls.expand,
+                                expand_rate_limit=cls.expand_rate_limit)
+        cls.port = cls.srv.server_address[1]
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    def expand_post(self, urls, headers=None):
+        body = json.dumps({"urls": urls}).encode()
+        hdrs = {"Content-Type": "application/json", "X-Auth-Token": TOKEN}
+        hdrs.update(headers or {})
+        return self.request("POST", "/expand", hdrs, body)
+
+
+class TestExpand(ExpandCase):
+    def test_videos_only_never_calls_yt_dlp(self):
+        calls = []
+        original, self.srv.expand = self.srv.expand, lambda *a, **k: calls.append(a) or []
+        try:
+            resp, body = self.expand_post([GOOD_URL, "https://youtu.be/AAAAAAAAAAA?si=x", GOOD_URL])
+        finally:
+            self.srv.expand = original
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(json.loads(body), {"ids": ["dQw4w9WgXcQ", "AAAAAAAAAAA"], "truncated": False})
+        self.assertEqual(calls, [])
+
+    def test_playlist_is_capped_and_flagged(self):
+        resp, body = self.expand_post([PLAYLIST_URL])
+        self.assertEqual(resp.status, 200)
+        data = json.loads(body)
+        self.assertEqual(data["ids"], IDS[:server.MAX_BATCH])
+        self.assertTrue(data["truncated"])
+
+    def test_mixed_input_keeps_order_and_removes_duplicates(self):
+        resp, body = self.expand_post([GOOD_URL, PLAYLIST_URL, IDS[2].join(["https://youtu.be/", ""])])
+        ids = json.loads(body)["ids"]
+        self.assertEqual(ids[0], "dQw4w9WgXcQ")
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertLessEqual(len(ids), server.MAX_BATCH)
+
+    def test_limits_on_number_of_links_and_playlists(self):
+        for urls in [[], [GOOD_URL] * (server.MAX_BATCH + 1), "not a list", None, {"a": 1}]:
+            with self.subTest(urls=urls):
+                resp, _ = self.expand_post(urls)
+                self.assertEqual(resp.status, 400)
+        many = [f"https://www.youtube.com/playlist?list=PL{n:013d}" for n in range(server.MAX_PLAYLISTS + 1)]
+        resp, body = self.expand_post(many)
+        self.assertEqual(resp.status, 400)
+        self.assertIn("playlists", json.loads(body)["error"])
+
+    def test_bad_link_is_reported_by_position_without_echoing_it(self):
+        resp, body = self.expand_post([GOOD_URL, "https://evil.com/<script>alert(1)</script>"])
+        self.assertEqual(resp.status, 400)
+        error = json.loads(body)["error"]
+        self.assertIn("Link 2", error)
+        self.assertNotIn("evil", error)
+        self.assertNotIn("script", error)
+
+    def test_non_string_entries_rejected(self):
+        for urls in [[5], [None], [["x"]], [{"u": 1}]]:
+            with self.subTest(urls=urls):
+                self.assertEqual(self.expand_post(urls)[0].status, 400)
+
+    def test_expand_needs_the_same_protections_as_convert(self):
+        for headers, status in [({"X-Auth-Token": "wrong"}, 403), ({"Origin": "https://evil.com"}, 403),
+                                ({"Sec-Fetch-Site": "cross-site"}, 403), ({"Content-Type": "text/plain"}, 415)]:
+            with self.subTest(headers=headers):
+                self.assertEqual(self.expand_post([GOOD_URL], headers)[0].status, status)
+        resp, _ = self.request("POST", "/expand", {"Content-Type": "application/json", "X-Auth-Token": TOKEN,
+                                                    "Host": "evil.com"}, b'{"urls": []}')
+        self.assertEqual(resp.status, 403)
+        resp, _ = self.request("POST", "/expand", {"Content-Type": "application/json", "X-Auth-Token": TOKEN},
+                               b"x" * (server.MAX_BODY_BYTES + 1))
+        self.assertEqual(resp.status, 413)
+
+    def test_playlist_errors_are_generic(self):
+        def failing(playlist_id, cancelled=None):
+            raise server.ConvertError("Could not read this playlist. It may be private or unavailable.")
+        original, self.srv.expand = self.srv.expand, failing
+        try:
+            resp, body = self.expand_post([PLAYLIST_URL])
+        finally:
+            self.srv.expand = original
+        self.assertEqual(resp.status, 502)
+        self.assertIn("playlist", json.loads(body)["error"])
+        self.assertFalse(self.srv.busy.locked())  # lock released after a failure
+
+
+class TestExpandRateLimit(ExpandCase):
+    expand_rate_limit = 2
+
+    def test_only_playlist_lookups_are_limited(self):
+        for _ in range(10):  # videos never reach yt-dlp, so they don't count
+            self.assertEqual(self.expand_post([GOOD_URL])[0].status, 200)
+        statuses = [self.expand_post([PLAYLIST_URL])[0].status for _ in range(4)]
+        self.assertEqual(statuses, [200, 200, 429, 429])
+        self.assertEqual(self.expand_post([PLAYLIST_URL])[0].getheader("Retry-After"), "60")
+
+
+class TestExpandSharesTheBusyLock(ExpandCase):
+    expand = staticmethod(lambda playlist_id, cancelled=None: (SlowConvert.started.set(),
+                                                               SlowConvert.release.wait(10), IDS[:3])[2])
+
+    def test_playlist_lookup_and_conversion_never_run_together(self):
+        SlowConvert.started.clear()
+        SlowConvert.release.clear()
+        results = []
+        t = threading.Thread(target=lambda: results.append(self.expand_post([PLAYLIST_URL])[0].status))
+        t.start()
+        self.assertTrue(SlowConvert.started.wait(5))
+        self.assertEqual(self.post({"url": GOOD_URL})[0].status, 429)   # a conversion is refused
+        self.assertEqual(self.expand_post([PLAYLIST_URL])[0].status, 429)  # and so is a second lookup
+        SlowConvert.release.set()
+        t.join(10)
+        self.assertEqual(results, [200])
+        self.assertEqual(self.post({"url": GOOD_URL})[0].status, 200)
+
+
+class TestConvertStillRejectsPlaylists(ServerCase):
+    def test_convert_takes_exactly_one_video(self):
+        for url in [PLAYLIST_URL, "https://www.youtube.com/@channel"]:
+            with self.subTest(url=url):
+                resp, body = self.post({"url": url})
+                self.assertEqual(resp.status, 400)
+                self.assertEqual(json.loads(body)["error"], server.BAD_LINK)
+        resp, _ = self.post({"urls": [GOOD_URL]})
+        self.assertEqual(resp.status, 400)
+
+
+class TestKillChildren(unittest.TestCase):
+    def test_shutdown_stops_running_downloads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            errors = []
+            def run():
+                try:
+                    server.run_downloader([sys.executable, "-c", "import time; time.sleep(60)"], tmp, 60)
+                except server.ConvertError as exc:
+                    errors.append(str(exc))
+            t = threading.Thread(target=run)
+            t.start()
+            for _ in range(50):
+                if server._children:
+                    break
+                time.sleep(0.1)
+            self.assertTrue(server._children)
+            server.kill_children()
+            t.join(10)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(errors, ["Could not convert this video."])
+            self.assertFalse(server._children)
+
+
+
 class TestBinding(unittest.TestCase):
     def test_default_host_is_loopback(self):
         import ipaddress
