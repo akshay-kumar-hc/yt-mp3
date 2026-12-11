@@ -318,6 +318,15 @@ class TestHappyPath(ServerCase):
         self.assertEqual(resp.getheader("X-Content-Type-Options"), "nosniff")
 
 
+class TestBusyLockReleasedBeforeSend(ServerCase):
+    """Regression: back-to-back requests must never see a stale 'busy' lock."""
+
+    def test_sequential_requests_never_report_busy(self):
+        for _ in range(100):
+            resp, _ = self.post({"url": GOOD_URL})
+            self.assertEqual(resp.status, 200)
+
+
 class TestRateLimit(ServerCase):
     rate_limit = 3
 

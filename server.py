@@ -297,10 +297,15 @@ class Handler(BaseHTTPRequestHandler):
         if not self.server.busy.acquire(blocking=False):
             return self._error(429, "Another conversion is running. Try again when it finishes.",
                                {"Retry-After": "10"})
+        holding = True  # the lock covers the conversion only, not sending the file
         try:
             log.info("Converting video %s", video_id)
             with tempfile.TemporaryDirectory(prefix="yt-mp3-") as tmp:
-                mp3 = self.server.convert(video_id, tmp)
+                try:
+                    mp3 = self.server.convert(video_id, tmp)
+                finally:
+                    holding = False
+                    self.server.busy.release()
                 self._stream_file(mp3)
         except ConvertError as exc:
             self._error(502, str(exc))
@@ -310,7 +315,8 @@ class Handler(BaseHTTPRequestHandler):
             log.exception("Unexpected error")
             self._error(500, "Conversion failed.")
         finally:
-            self.server.busy.release()
+            if holding:  # e.g. the temp directory could not be created
+                self.server.busy.release()
 
     def _stream_file(self, path: Path):
         name = safe_filename(path.name)
