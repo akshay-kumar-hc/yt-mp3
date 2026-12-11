@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <title>YouTube to MP3</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<style>
+<style nonce="__NONCE__">
   body { font: 15px/1.6 -apple-system, "Segoe UI", system-ui, sans-serif; color: #1f2328;
          max-width: 560px; margin: 48px auto; padding: 0 16px; }
   h1 { font-size: 22px; }
@@ -24,7 +24,7 @@
 <h1>YouTube to MP3</h1>
 
 <label for="url">YouTube link</label>
-<input type="text" id="url" placeholder="https://www.youtube.com/watch?v=...">
+<input type="text" id="url" maxlength="200" autocomplete="off" placeholder="https://www.youtube.com/watch?v=...">
 
 <label>Save to</label>
 <div class="row">
@@ -36,7 +36,9 @@
 <div id="status">Ready.</div>
 <p><small>Only download content you own, are licensed to use, or that is in the public domain.</small></p>
 
-<script>
+<script nonce="__NONCE__">
+  // Replaced by server.py when it serves the page. Opening this file directly won't work.
+  const TOKEN = "__AUTH_TOKEN__";
   let dirHandle = null;
   const $ = id => document.getElementById(id);
 
@@ -64,10 +66,16 @@
     try {
       const res = await fetch("/convert", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url })
+        headers: { "Content-Type": "application/json", "X-Auth-Token": TOKEN },
+        body: JSON.stringify({ url }),
+        credentials: "omit",
+        referrerPolicy: "no-referrer"
       });
-      if (!res.ok) throw new Error((await res.json()).error || "Conversion failed.");
+      if (!res.ok) {
+        let msg = "Conversion failed.";
+        try { msg = (await res.json()).error || msg; } catch (_) { /* non-JSON error */ }
+        throw new Error(msg);
+      }
       const name = decodeURIComponent(res.headers.get("X-Filename") || "audio.mp3")
                      .replace(/[\\/:*?"<>|]/g, "_");
       const blob = await res.blob();
